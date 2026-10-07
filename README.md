@@ -1,198 +1,204 @@
 # relay-rs
 
-Personal Rust rewrite of Plezy's Watch Together relay (`~/oss/plezy/server/`,
-Go), targeting `protocolVersion = 2` only, for deployment to Railway. Wire
-protocol is vendored at `relay_protocol.json`.
+A self-hostable relay server for [Plezy](https://github.com/edde746/plezy)'s
+**Watch Together** feature, written in Rust. It's a single static binary
+(or a ~scratch Docker image) that lets Plezy clients create and join shared
+playback rooms and keeps them in sync.
 
-Full architecture/design spec (crate choices, module layout, concurrency
-model, persistence model, Dockerfile sketch, Railway setup notes) lives at
-`~/.claude/plans/iridescent-jumping-treehouse.md` — read that first if
-anything below is ambiguous. Business logic (exact per-message-type
-semantics, quotas, host-transfer eligibility algorithm) was extracted from
-`~/oss/plezy/server/main.go` et al.; re-derive from there if `room.rs`
-behavior is ever in question.
+It is a rewrite of the official Go relay and speaks **wire protocol
+version 2 only**. The protocol definition is vendored in
+[`relay_protocol.json`](relay_protocol.json).
 
-## Status
+## Features
 
-Modules implemented and building: `protocol.rs`, `ids.rs`, `error.rs`,
-`room.rs` + `host_transfer.rs` (room state machine), `registry.rs`,
-`quotas.rs`, `client_ip.rs`, `logs.rs`, `snapshot.rs`, `cleanup.rs`,
-`connection.rs`, `ws.rs`, `config.rs`. `main.rs` is wired up (`AppState`,
-router, background tasks, graceful shutdown). `cargo test` is clean: 51
-tests (26 unit + `tests/protocol_conformance.rs`,
-`tests/room_state_machine.rs`, `tests/ws_integration.rs`), all stable
-across repeated runs. Also manually smoke-tested via `docker build`/
-`docker run` (`/health`, `/logs`, a real WS `create` round-trip persisting
-to a mounted `/data` volume, `docker stop` triggering graceful shutdown).
+- Create/join/resume rooms, broadcast and directed messages, host transfer,
+  end-session — the full v2 protocol, including reconnect tokens.
+- Rooms survive restarts: state is snapshotted to disk (debounced, atomic
+  writes) and restored on boot, so guests can resume after a redeploy.
+- Per-IP and global connection limits, connect-rate limiting, and
+  per-connection message rate limiting.
+- Correct client-IP resolution behind reverse proxies (opt-in, via a
+  trusted-CIDR allowlist).
+- Optional crash-log upload endpoint that Plezy clients can use.
+- Graceful shutdown on `SIGTERM`/`Ctrl-C`: flushes the snapshot before exit.
 
-## Development
+## Quick start
 
-### Running locally
+### Docker (recommended)
 
-```
-cargo run
-```
-
-Config comes from `config.rs`, every flag has an env-var fallback (Railway
-sets these via its dashboard, so no CLI flags are needed there):
-
-| Flag | Env var | Default | Notes |
-| --- | --- | --- | --- |
-| `--addr` | `ADDR` | unset | Full `host:port`; overrides `--port`/`PORT` when set. |
-| `--port` | `PORT` | `8080` | Binds `0.0.0.0:<port>`. Railway injects `PORT` automatically. |
-| `--log-dir` | `LOG_DIR` | `/data/logs` | Crash-log storage directory (currently unused by `logs.rs`, which stores in memory — reserved for a future on-disk store). |
-| `--state-file` | `STATE_FILE` | `/data/rooms.json` | Room-state snapshot path. |
-| `--trusted-proxy-cidrs` | `TRUSTED_PROXY_CIDRS` | `""` | Comma-separated CIDRs. Empty means "trust no proxy." See the Railway section below before setting this. |
-
-The defaults point at `/data/...`, which won't exist on a dev machine.
-Override both for local runs, e.g.:
-
-```
-STATE_FILE=./tmp/rooms.json LOG_DIR=./tmp/logs RUST_LOG=info cargo run
-```
-
-`RUST_LOG` controls `tracing-subscriber`'s `EnvFilter` — unset, it emits
-nothing; `RUST_LOG=info` is a reasonable default for local runs, `debug`
-for more detail.
-
-### Running tests
-
-```
-cargo test
-```
-
-Currently 26 unit tests (`host_transfer`, `client_ip`, `ids`, `quotas`).
-There's no `tests/` integration suite yet — see checklist item 3.
-
-### Docker
-
-```
+```sh
 docker build -t relay-rs .
 docker run --rm -p 8080:8080 \
   -e RUST_LOG=info \
-  -v "$(pwd)/tmp/data:/data" \
+  -v "$(pwd)/data:/data" \
   relay-rs
+
 curl http://127.0.0.1:8080/health
 ```
 
-The image is a multi-stage `rust:1.98.1-alpine` → `scratch` build (see
-`Dockerfile`) with no shell or CA certs in the final image — it's a
-single static binary. Mount `/data` (as above) if you want
-`rooms.json`/crash logs to survive a container restart; without it,
-state is lost when the container stops.
+Mount a volume at `/data` if you want rooms to survive container restarts.
+Without it, state is lost when the container stops.
 
-### Deploying to Railway
+The image is a multi-stage `rust:alpine` → `scratch` build: one static
+binary, no shell, no CA certs. The relay makes no outbound TLS connections,
+so none are needed.
 
-1. Deploy this repo as its own Railway service (separate from the Go
-   relay, if that's still running).
-2. **Attach a Railway Volume mounted at `/data`.** The Dockerfile's
-   `VOLUME /data` does *not* provision persistent storage on Railway by
-   itself — without an attached Volume, `rooms.json` and crash logs are
-   wiped on every redeploy.
-3. Set the service's health-check path to `GET /health` in the Railway
-   dashboard.
-4. Leave `TRUSTED_PROXY_CIDRS` unset for the first deploy — the relay
-   starts up with a loud warning and trusts no proxy, which is safe by
-   default. After deploying, make one real external request and check
-   the logs for the resolved peer address (and whether Railway even sends
-   `X-Forwarded-For`), then set `TRUSTED_PROXY_CIDRS` to match Railway's
-   actual edge network. **Do not** reuse the value from
-   `~/oss/plezy/server/docker-compose.yml` — that's tuned for Plezy's own
-   VPS + reverse-proxy topology, not Railway's.
-5. Point Plezy's Settings → custom relay URL at the deployed service only
-   after a manual end-to-end test (create/join, playback sync, a guest
-   disconnect+resume, a host transfer) on two real devices — see
-   checklist item 6.
+### From source
 
-## Checklist — what's left
+Requires the Rust toolchain pinned in `rust-toolchain.toml`.
 
-### 1. Finish `main.rs` — done
-`AppState` is constructed, the router is built, and the listener is
-bound. Implemented in this session:
-- [x] Parse `Config` (`config.rs`, already done), init `tracing-subscriber`.
-- [x] Build `ClientIpResolver` from `trusted_proxy_cidrs` — **warn loudly
-      and continue** if unset/empty per the accepted design decision (don't
-      refuse to start).
-- [x] `snapshot::load_snapshot(state_file, now)` at startup, then
-      `Registry::new(snapshot_handle)` + `registry.restore(restored)`.
-- [x] Construct `AppState { registry, logs, client_ip, connections,
-      connect_limiter, snapshot }` (fields already defined in `lib.rs`).
-- [x] Build the `axum::Router`: `GET /relay` → `ws::ws_handler`, `POST /logs`
-      and `GET /logs/:id` → handlers already written in `logs.rs`
-      (`post_logs`, `get_logs`), `GET /health` → `logs::health`. Apply
-      `tower_http` body-size limit on `POST /logs`.
-- [x] Bind on `config.bind_addr()` with `axum::serve` +
-      `into_make_service_with_connect_info::<SocketAddr>()` (needed for
-      `ws.rs`'s `ConnectInfo<SocketAddr>` extractor).
-- [x] Spawn `snapshot::run(rx, registry, state_file)` as a background task
-      (pair it with the `snapshot::channel()` sender wired into
-      `AppState.snapshot`).
-- [x] Spawn `cleanup::run(app)` as a background task (5-min sweep).
-- [x] Graceful shutdown: SIGTERM/ctrl_c handler that calls
-      `snapshot.flush_and_stop(timeout)` before exiting.
+```sh
+STATE_FILE=./data/rooms.json RUST_LOG=info cargo run --release
+```
 
-### 2. Dependency fix already applied
-`futures-util` was only in `[dev-dependencies]` but `connection.rs` uses it
-in non-test code (`SinkExt`/`StreamExt` for splitting the WS socket) — this
-broke `cargo build`. Moved it to `[dependencies]`. Confirmed `cargo build`
-and `cargo test` are clean after this change (verified during this
-session).
+The defaults write to `/data/...`, which usually doesn't exist on a dev
+machine, so override `STATE_FILE` (and `LOG_DIR`) for local runs.
 
-### 3. Tests — done
-All three planned files exist; `cargo test` is clean (51 tests: 26 unit +
-25 across the new integration files, 0 warnings), stable across repeated
-runs (no sleep-based flakiness):
-- [x] `tests/protocol_conformance.rs` — loads `relay_protocol.json` at
-      test time and asserts every `protocol.rs` const/limit matches it
-      verbatim. **This immediately caught a real bug**: the vendored
-      `relay_protocol.json` had `maxRoomSize: 6`, while `protocol.rs`,
-      Go's generated const, and the canonical
-      `~/oss/plezy/relay_protocol.json` all say `8`. Re-vendored the file
-      from the canonical source to fix it (see `git diff` on
-      `relay_protocol.json`).
-- [x] `tests/room_state_machine.rs` — idempotent host re-`create` (both
-      the pure `RoomState::reconnect_host` reannounce-on-absence behavior
-      and `Registry::create`'s idempotent-reuse-vs-reclaim-vs-`room_exists`
-      branching), guest reservation resume within/past the 5-minute grace
-      window, host transfer eligibility integration (through
-      `transfer_host` + the real `hostTransferEligibility` broadcast, not
-      just `host_transfer.rs`'s pure-function unit tests), leave/endSession
-      two-phase commit and rollback-on-persist-failure (via `begin_*`
-      /`finish_*` with `persisted: true/false`).
-- [x] `tests/ws_integration.rs` — a real bound axum server + real
-      `tokio-tungstenite` WS client over real TCP: create → join from a
-      second connection → broadcast/sendTo → leave → endSession, plus a
-      resume-after-abrupt-disconnect edge, a per-IP connection-quota edge,
-      and a connect-attempt rate-limiter edge (isolated from the
-      connection quota by closing each connection between attempts, since
-      both caps happen to be the same number).
-- [x] `cargo test` clean after adding these.
+## Pointing Plezy at your relay
 
-### 4. Dockerfile — done
-Multi-stage `rust:1.98.1-alpine` → `scratch` build (bumped from the plan's
-`1.82-alpine` sketch to match `rust-toolchain.toml`'s pinned `1.98.1`; no
-CA-cert copy since there's no outbound TLS in scope). `docker build`
-verified clean; see item 6 for the run-time smoke test that passed
-against it (`/health`, `/logs`, a raw WS upgrade + `create` round-trip
-that persisted to a mounted `/data` volume, and `docker stop` triggering
-graceful shutdown + snapshot flush with exit code 0).
+In Plezy, go to **Settings → custom relay URL** and enter the base URL of
+your server, e.g. `https://relay.example.com`.
 
-### 5. README dev instructions — done
-Added a `## Development` section above: local run instructions
-(`cargo run` + the full `config.rs` flag/env-var table with defaults),
-`cargo test`, `docker build`/`docker run` steps, and the Railway
-deployment notes (Volume attachment for `/data`, health-check path
-`GET /health`, and the `TRUSTED_PROXY_CIDRS` discovery procedure).
+- Enter the **base URL only**. Plezy appends `/relay` itself and switches
+  `http`→`ws` / `https`→`wss` on its own.
+- For anything reachable from the internet, put the server behind TLS
+  (your platform's edge, Caddy, nginx, Cloudflare, etc.) so clients connect
+  over `wss://`.
+- Only current Plezy clients that speak protocol v2 are supported. An older
+  client (legacy `protocolVersion` 0) will be rejected with a
+  `protocol_mismatch` error — update the app on that device.
 
-### 6. Deploy + verify
-- [x] `docker build` + `docker run` locally, confirm `/health` and a manual
-      WS session round-trip (`websocat` wasn't installed locally, so this
-      was verified with a raw Python WS-handshake script instead — a
-      `create` message got a real `created` reply and persisted to the
-      mounted `/data` volume as expected).
-- [ ] Deploy to Railway as its own service, confirm `/health` via the
-      public URL.
-- [ ] Point Plezy's Settings → custom relay URL at it on two real devices,
-      run an actual Watch Together session (create/join, playback sync,
-      one guest disconnect+resume, a host transfer) before treating it as
-      production-ready.
+## Configuration
+
+Every option is available as both a CLI flag and an environment variable.
+
+| Flag | Env var | Default | Description |
+| --- | --- | --- | --- |
+| `--port` | `PORT` | `8080` | Port to bind on `0.0.0.0`. Platforms like Railway/Heroku/Fly set this for you. |
+| `--addr` | `ADDR` | unset | Full `host:port` to bind. Overrides `--port`/`PORT` when set. |
+| `--state-file` | `STATE_FILE` | `/data/rooms.json` | Where the room snapshot is persisted. |
+| `--log-dir` | `LOG_DIR` | `/data/logs` | Reserved for on-disk crash logs. Currently unused — crash logs are kept in memory. |
+| `--trusted-proxy-cidrs` | `TRUSTED_PROXY_CIDRS` | empty | Comma-separated CIDRs of reverse proxies whose `X-Forwarded-For` header should be trusted. Empty means trust nobody. |
+| — | `RUST_LOG` | unset (silent) | Log filter, e.g. `info` or `relay_rs=debug`. Set this, or you'll see no output. |
+
+### Running behind a reverse proxy
+
+Per-IP limits only work if the relay knows the real client address. By
+default it uses the raw TCP peer, which behind a proxy is the proxy itself,
+so **all users would share one quota**.
+
+To fix that, set `TRUSTED_PROXY_CIDRS` to the address range(s) your proxy
+connects from, e.g. `10.0.0.0/8,172.16.0.0/12`. Only requests whose peer is
+inside those ranges have their `X-Forwarded-For` honored; anyone else
+connecting directly can't spoof it. Leaving it empty is safe, just coarse —
+the relay logs a warning at startup.
+
+To discover the right value on a new platform, deploy with it unset, make
+one real external request, check the logged peer address, and set the CIDR
+to match your platform's internal network.
+
+## HTTP endpoints
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /relay` | WebSocket upgrade; the Watch Together protocol. |
+| `GET /health` | Liveness check. Use this as your platform health check. |
+| `POST /logs` | Crash-log upload from clients (max 1 MiB body, one upload per minute per IP). Returns a short ID. |
+| `GET /logs/:id` | Fetch an uploaded log by ID. Failed lookups are rate limited. |
+
+Uploaded logs are held in memory (max 500 entries) and expire after 3 days.
+
+## Limits
+
+| Limit | Value |
+| --- | --- |
+| Peers per room | 8 |
+| Max WebSocket message size | 64 KiB |
+| Concurrent connections (global) | 100 |
+| Concurrent connections per IP | 5 |
+| New connection attempts per IP | burst 5, then 1/sec |
+| Messages per connection | burst 30, then 10/sec |
+| Guest resume window after disconnect | 5 minutes |
+
+These are compile-time constants (`src/quotas.rs`, `src/protocol.rs`). The
+protocol-level ones must match `relay_protocol.json` — a test enforces it —
+so change them in source and rebuild if you need different values.
+
+## Persistence
+
+Room state is written to `STATE_FILE` shortly after changes (debounced,
+via atomic write-and-rename) and flushed on graceful shutdown. On startup
+the snapshot is loaded and sanity-checked, expired entries dropped, and
+rooms restored. A background sweep runs every 5 minutes to clean up stale
+rooms and reservations.
+
+Put `STATE_FILE` on a persistent volume if you want rooms to survive
+redeploys. If the file is missing or unreadable the server just starts
+empty.
+
+## Deploying
+
+### Railway
+
+1. Create a service from this repo; Railway builds the `Dockerfile`.
+2. **Attach a Volume mounted at `/data`** in the Railway dashboard.
+   Railway ignores the Dockerfile `VOLUME` instruction, so without this,
+   rooms are wiped on every deploy.
+3. Set the health-check path to `/health`.
+4. Generate a public domain and use it as your custom relay URL in Plezy.
+5. Optionally set `RUST_LOG=info`, and `TRUSTED_PROXY_CIDRS` once you've
+   confirmed Railway's proxy addresses (see above).
+
+### Any other host (Fly.io, a VPS, Kubernetes, ...)
+
+Run the container or binary, persist `/data` (or point `STATE_FILE` at a
+persistent path), terminate TLS in front of it, and set
+`TRUSTED_PROXY_CIDRS` to your proxy's range. A minimal Compose example:
+
+```yaml
+services:
+  relay:
+    build: .
+    restart: unless-stopped
+    ports: ["8080:8080"]
+    environment:
+      RUST_LOG: info
+      # TRUSTED_PROXY_CIDRS: "172.18.0.0/16"
+    volumes:
+      - relay-data:/data
+volumes:
+  relay-data:
+```
+
+## Troubleshooting
+
+- **No log output** — set `RUST_LOG=info`.
+- **Plezy shows `protocol_mismatch`** — the client is too old (protocol
+  v0). Update Plezy on that device.
+- **Plezy can't connect at all** — check that the URL is the base URL (no
+  `/relay` suffix), that TLS is in place for `https`, and that your proxy
+  forwards WebSocket upgrades.
+- **Everyone hits `rate_limited` / connection limits** — you're likely
+  behind a proxy without `TRUSTED_PROXY_CIDRS` set, so all clients share
+  one IP.
+- **Rooms vanish after redeploy** — `/data` isn't on a persistent volume.
+
+## Development
+
+```sh
+cargo test
+```
+
+Runs unit tests plus integration suites in `tests/`:
+
+- `protocol_conformance.rs` — asserts constants match `relay_protocol.json`.
+- `room_state_machine.rs` — room, reservation, and host-transfer logic.
+- `ws_integration.rs` — real server and WebSocket clients over TCP.
+
+Source layout: `protocol.rs` (wire types), `room.rs` / `host_transfer.rs`
+(room state machine), `registry.rs` (room registry), `quotas.rs` (limits),
+`client_ip.rs`, `snapshot.rs` (persistence), `cleanup.rs`, `logs.rs`,
+`connection.rs` / `ws.rs` (WebSocket handling), `config.rs`, `main.rs`.
+
+If behavior is ever in question, the reference implementation is the
+Go server and Dart client in the upstream Plezy repo.
